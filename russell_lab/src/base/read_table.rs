@@ -120,28 +120,41 @@ where
     // read file
     let path = Path::new(full_path).to_path_buf();
     let input = File::open(path).map_err(|_| "cannot open file")?;
-    let buffered = BufReader::new(input);
-    let lines_iter = buffered.lines();
+    let mut buffered = BufReader::new(input);
+    let mut line = String::new();
 
     // results
     let mut header_labels = Vec::new();
-    let mut table: HashMap<String, Vec<T>> = HashMap::new();
+    let mut columns: Vec<Vec<T>> = Vec::new();
+    let mut order = Vec::new();
 
     // parse rows, ignoring comments and empty lines
     let mut first_row = true;
     let mut number_of_columns = 0;
-    for v in lines_iter {
-        // extract line
-        let line = v.unwrap(); // must panic because no error expected here
+    loop {
+        line.clear();
+        if buffered.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
 
         // ignore comments or empty lines
-        let maybe_data = line.trim_start().trim_end_matches("\n");
+        let maybe_data = line.trim_start();
         if maybe_data.starts_with("#") || maybe_data.is_empty() {
             continue; // nothing to parse
         }
 
         // remove whitespace
         let row_values = maybe_data.split_whitespace();
+
+        // Resolve each label once, when the first data row arrives.
+        if !first_row && columns.is_empty() {
+            let mut indices = HashMap::new();
+            for label in &header_labels {
+                let index = *indices.entry(label).or_insert(columns.len());
+                order.push(index);
+                columns.push(Vec::new());
+            }
+        }
 
         // loop over columns
         let mut column_index = 0;
@@ -171,17 +184,11 @@ where
                 header_labels.push(label);
             } else {
                 // parse value
-                if column_index >= header_labels.len() {
+                if column_index >= order.len() {
                     return Err("there are more columns than labels");
                 }
                 let value = s.parse::<T>().map_err(|_| "cannot parse value")?;
-                let label = &header_labels[column_index];
-                match table.get_mut(label) {
-                    Some(column) => column.push(value),
-                    None => {
-                        table.insert(label.clone(), vec![value]);
-                    }
-                }
+                columns[order[column_index]].push(value);
             };
             column_index += 1;
         }
@@ -202,7 +209,8 @@ where
         }
     }
 
-    Ok(table)
+    // Repeated labels supplied by the caller share the first matching column.
+    Ok(header_labels.into_iter().zip(columns).filter(|(_, col)| !col.is_empty()).collect())
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -230,6 +238,9 @@ mod tests {
         assert_eq!(table.err(), Some("there are more columns than labels"));
 
         table = read_table("./data/tables/bad_more_columns_than_labels.txt", None);
+        assert_eq!(table.err(), Some("there are more columns than labels"));
+
+        table = read_table("./data/tables/bad_extra_column_later.txt", None);
         assert_eq!(table.err(), Some("there are more columns than labels"));
 
         table = read_table("./data/tables/bad_cannot_parse_value.txt", None);
@@ -294,6 +305,20 @@ mod tests {
         // wrong labels
         let table: Result<HashMap<String, Vec<f64>>, StrError> = read_table(full_path, Some(&["x", "y", "z"]));
         assert_eq!(table.err(), Some("column data is missing"));
+    }
+
+    #[test]
+    fn read_table_groups_repeated_labels_in_row_order() {
+        let table = read_data("./data/tables/repeated-labels.txt", &["x", "y", "x"]).unwrap();
+        assert_eq!(table.len(), 2);
+        assert_eq!(table["x"], &[1.0, 3.0, 4.0, 6.0]);
+        assert_eq!(table["y"], &[2.0, 5.0]);
+    }
+
+    #[test]
+    fn read_table_without_data_returns_an_empty_map() {
+        let table = read_table::<f64, _>("./data/tables/header-only.txt", None).unwrap();
+        assert!(table.is_empty());
     }
 
     #[test]
